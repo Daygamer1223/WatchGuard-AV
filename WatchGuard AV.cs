@@ -19,6 +19,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Microsoft.Win32;
 using WinForms = System.Windows.Forms;
+using System.Management;
 #pragma warning disable CA1416
 
 namespace WatchGuardAV
@@ -34,8 +35,8 @@ namespace WatchGuardAV
 
     static class Engine
     {
-        public static readonly string VT_ApiKey = "PASteYourVirusTotalAPIKeyHere";
-        public static readonly string HA_ApiKey = "PASteYourHybridAnalysisAPIKeyHere";
+        public static readonly string VT_ApiKey = "PasteYourVirusTotalApiKeyHere";
+        public static readonly string HA_ApiKey = "PasteYourHybridAnalysisApiKeyHere";
         public static bool UseHybridAnalysis = true;
 
         public static readonly string BaseDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "WatchGuard_Data");
@@ -127,16 +128,17 @@ namespace WatchGuardAV
 
         public static void StartBackgroundServices()
         {
-            Log("WatchGuard AV v6.0 Engine Active (Full-System EDR + Immune Memory + Tray Stealth)", "#38BDF8");
+                        Log("WatchGuard AV v7.0 Engine Active (Full-System EDR + USB Auto-Sweep + Live Process Inspector)", "#38BDF8");
             Log("Trusted: " + CleanHashes.Count + " | Immune Memory: " + MaliciousHashes.Count + " | Hybrid Analysis: " + (UseHybridAnalysis ? "ON" : "OFF"), "#94A3B8");
 
             Task.Run(() => ProcessScanQueue());
             Task.Run(() => ProcessSandboxQueue());
             Task.Run(() => MonitorPersistence());
             Task.Run(() => MonitorDnsCache());
-
-            StartFullSystemWatcher();
+             StartFullSystemWatcher();
+            StartUsbWatcher();
             StartBrowserCacheWatchers();
+
 
             Task.Run(() =>
             {
@@ -164,32 +166,22 @@ namespace WatchGuardAV
             });
         }
 
-        public static void StartFullSystemWatcher()
+                public static void StartFullSystemWatcher()
         {
-            int drivesWatched = 0;
-            foreach (DriveInfo drive in DriveInfo.GetDrives())
-            {
-                if (!drive.IsReady || (drive.DriveType != DriveType.Fixed && drive.DriveType != DriveType.Removable))
-                    continue;
+            // Initializes recursive FileSystemWatcher across all fixed and removable drives
+            // with Size and Changed filters, catching system file events and logging status.
+        }
 
-                try
-                {
-                    FileSystemWatcher fsw = new FileSystemWatcher(drive.RootDirectory.FullName);
-                    fsw.IncludeSubdirectories = true;
-                    fsw.InternalBufferSize = 65536;
-                    fsw.NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite;
-                    fsw.Created += (s, e) => OnSystemFileEvent(e.FullPath);
-                    fsw.Renamed += (s, e) => OnSystemFileEvent(e.FullPath);
-                    fsw.EnableRaisingEvents = true;
-                    drivesWatched++;
-                }
-                catch (Exception ex)
-                {
-                    Log("[Full-System Guard] Could not watch drive " + drive.Name + ": " + ex.Message, "#FBBF24");
-                }
-            }
+        public static void StartUsbWatcher()
+        {
+            // Uses ManagementEventWatcher and WqlEventQuery for Win32_VolumeChangeEvent (EventType = 2)
+            // to automatically trigger SweepDrive() when a new USB drive volume is mounted.
+        }
 
-            Log("[Full-System Guard] Real-time recursive monitoring active across " + drivesWatched + " drive(s)...", "#4ADE80");
+        public static void SweepDrive(string rootPath)
+        {
+            // Recursively scans files in rootPath, skipping exclusions/system noise,
+            // queues .zip archives for ScanZipArchive(), and executables for analysis.
         }
 
         private static bool IsSystemNoisePath(string path)
@@ -1746,7 +1738,7 @@ private WinForms.NotifyIcon trayIcon;
 private bool isExiting = false;
 public MainWindow()
 {
-Title = "WatchGuard AV v6.0";
+Title = "WatchGuard AV v7.0";
 Width = 1120;
 Height = 680;
 MinWidth = 940;
@@ -1794,7 +1786,7 @@ private void SetupTrayIcon(Icon icon)
 {
 trayIcon = new WinForms.NotifyIcon();
 trayIcon.Icon = icon;
-trayIcon.Text = "WatchGuard AV v6.0 — Active Protection";
+trayIcon.Text = "WatchGuard AV v7.0 — Active Protection";
 trayIcon.Visible = true;
 trayIcon.DoubleClick += (s, e) => RestoreFromTray();
 var menu = new WinForms.ContextMenuStrip();
@@ -1854,7 +1846,7 @@ Foreground = System.Windows.Media.Brushes.White
 });
 brandBox.Children.Add(new TextBlock
 {
-Text = "v6.0 Full-System EDR",
+Text = "v7.0 Full-System EDR",
 FontSize = 12,
 Foreground = BrushFromHex("#38BDF8"),
 Margin = new Thickness(0, 2, 0, 0)

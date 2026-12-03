@@ -52,6 +52,9 @@ namespace WatchGuardAV
         public static readonly ConcurrentDictionary<string, bool> QueuedHashes = new ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         public static readonly ConcurrentDictionary<string, bool> AlertedHeuristics = new ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
+        private static readonly ConcurrentDictionary<string, DateTime> RecentFileEvents = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+
+
         public static readonly ConcurrentQueue<ScanTarget> HighPriorityQueue = new ConcurrentQueue<ScanTarget>();
         public static readonly ConcurrentQueue<ScanTarget> NormalQueue = new ConcurrentQueue<ScanTarget>();
         public static readonly AutoResetEvent QueueSignal = new AutoResetEvent(false);
@@ -63,6 +66,9 @@ namespace WatchGuardAV
         public static Dictionary<string, string> KnownStartupEntries = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public static HashSet<string> KnownScheduledTasks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public static readonly List<string> BrowserCacheDirs = new List<string>();
+
+        public static readonly List<FileSystemWatcher> ActiveWatchers = new List<FileSystemWatcher>();
+
         public static MainWindow UI;
 
         private static readonly ConcurrentDictionary<string, bool> CheckedDomains = new ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
@@ -166,23 +172,112 @@ namespace WatchGuardAV
             });
         }
 
-                public static void StartFullSystemWatcher()
+        public static void StartFullSystemWatcher()
         {
-            // Initializes recursive FileSystemWatcher across all fixed and removable drives
-            // with Size and Changed filters, catching system file events and logging status.
+            int drivesWatched = 0;
+            foreach (DriveInfo drive in DriveInfo.GetDrives())
+            {
+                try
+                {
+                    if (!drive.IsReady || (drive.DriveType != DriveType.Fixed && drive.DriveType != DriveType.Removable))
+                        continue;
+
+                    FileSystemWatcher driveFsw = new FileSystemWatcher(drive.RootDirectory.FullName);
+                    driveFsw.IncludeSubdirectories = true;
+                    driveFsw.InternalBufferSize = 65536;
+                    driveFsw.NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime;
+                    driveFsw.Created += (s, e) => OnSystemFileEvent(e.FullPath);
+                    driveFsw.Changed += (s, e) => OnSystemFileEvent(e.FullPath);
+                    driveFsw.Renamed += (s, e) => OnSystemFileEvent(e.FullPath);
+                    driveFsw.EnableRaisingEvents = true;
+                    ActiveWatchers.Add(driveFsw);
+                    drivesWatched++;
+                }
+                catch (Exception ex)
+                {
+                    Log("[Full-System Guard] Could not watch drive " + drive.Name + ": " + ex.Message, "#FBBF24");
+                }
+            }
+
+            try
+            {
+                string userDir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                FileSystemWatcher userFsw = new FileSystemWatcher(userDir);
+                userFsw.IncludeSubdirectories = true;
+                userFsw.InternalBufferSize = 65536;
+                userFsw.NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime;
+                userFsw.Created += (s, e) => OnSystemFileEvent(e.FullPath);
+                userFsw.Changed += (s, e) => OnSystemFileEvent(e.FullPath);
+                userFsw.Renamed += (s, e) => OnSystemFileEvent(e.FullPath);
+                userFsw.EnableRaisingEvents = true;
+                ActiveWatchers.Add(userFsw);
+            }
+            catch { }
+
+            Log("[Full-System Guard] Real-time recursive monitoring active across " + drivesWatched + " drive(s) + UserProfile...", "#4ADE80");
         }
 
         public static void StartUsbWatcher()
         {
-            // Uses ManagementEventWatcher and WqlEventQuery for Win32_VolumeChangeEvent (EventType = 2)
-            // to automatically trigger SweepDrive() when a new USB drive volume is mounted.
+            try
+            {
+                WqlEventQuery query = new WqlEventQuery("SELECT * FROM Win32_VolumeChangeEvent WHERE EventType = 2");
+                ManagementEventWatcher watcher = new ManagementEventWatcher(query);
+                watcher.EventArrived += (s, e) =>
+                {
+                    try
+                    {
+                        string driveName = Convert.ToString(e.NewEvent.Properties["DriveName"].Value);
+                        if (!string.IsNullOrEmpty(driveName))
+                        {
+                            string root = driveName.EndsWith("\\") ? driveName : (driveName + "\\");
+                            Log("[USB GUARD] Drive mounted: " + root + " — starting automatic sweep...", "#C084FC");
+                            NotifyTray("WatchGuard AV USB Guard", "Scanning newly mounted drive: " + root, WinForms.ToolTipIcon.Info);
+                            Task.Run(() => SweepDrive(root));
+                        }
+                    }
+                    catch { }
+                };
+                watcher.Start();
+                Log("[USB Guard] Monitoring for newly plugged-in USB & external drives...", "#4ADE80");
+            }
+            catch (Exception ex)
+            {
+                Log("[USB Guard Warning] " + ex.Message, "#FBBF24");
+            }
         }
 
         public static void SweepDrive(string rootPath)
         {
-            // Recursively scans files in rootPath, skipping exclusions/system noise,
-            // queues .zip archives for ScanZipArchive(), and executables for analysis.
+            if (!Directory.Exists(rootPath)) return;
+            int inspected = 0;
+            int queued = 0;
+
+            try
+            {
+                foreach (string file in Directory.GetFiles(rootPath, "*", SearchOption.AllDirectories))
+                {
+                    if (IsExcluded(file) || IsSystemNoisePath(file)) continue;
+                    inspected++;
+
+                    string ext = Path.GetExtension(file).ToLowerInvariant();
+                    if (ext == ".zip")
+                    {
+                        queued++;
+                        ScanZipArchive(file);
+                    }
+                    else if (IsExecutableExtension(ext) || HasExecutableMagicBytes(file))
+                    {
+                        queued++;
+                        EnqueueFile(file, Path.GetFileName(file), "USB Sweep (" + rootPath + ")", null, true);
+                    }
+                }
+            }
+            catch { }
+
+            Log("[USB SWEEP DONE] " + rootPath + " -> Checked " + inspected + " files, queued " + queued + " executables/ZIPs.", "#4ADE80");
         }
+
 
         private static bool IsSystemNoisePath(string path)
         {
@@ -209,55 +304,28 @@ namespace WatchGuardAV
             string ext = Path.GetExtension(path).ToLowerInvariant();
             if (!IsExecutableExtension(ext) && ext != ".zip") return;
 
+            DateTime lastSeen;
+            if (RecentFileEvents.TryGetValue(path, out lastSeen) && (DateTime.UtcNow - lastSeen).TotalSeconds < 4) return;
+
             Task.Run(() =>
             {
-                Thread.Sleep(2000);
+                for (int i = 0; i < 12; i++)
+                {
+                    Thread.Sleep(250);
+                    if (!File.Exists(path) || IsExcluded(path)) return;
+                    try
+                    {
+                        if (new FileInfo(path).Length > 0) break;
+                    }
+                    catch { }
+                }
+
                 if (!File.Exists(path) || IsExcluded(path)) return;
 
-string downloadsPath = Path.Combine(
-    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-    "Downloads");
-bool isDownloads = !string.IsNullOrEmpty(downloadsPath) &&
-                   (path.Equals(downloadsPath, StringComparison.OrdinalIgnoreCase) ||
-                    path.StartsWith(downloadsPath.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar,
-                        StringComparison.OrdinalIgnoreCase));
+                DateTime checkAgain;
+                if (RecentFileEvents.TryGetValue(path, out checkAgain) && (DateTime.UtcNow - checkAgain).TotalSeconds < 4) return;
+                RecentFileEvents[path] = DateTime.UtcNow;});}
 
-if (ext == ".zip")
-{
-    if (isDownloads) ScanZipArchive(path);
-    else EnqueueFile(path, Path.GetFileName(path), "System File Event", null, false);
-    return;
-}
-
-string hash = ComputeSha256(path);
-if (string.IsNullOrEmpty(hash)) return;
-lock (MaliciousHashes)
-{
-if (MaliciousHashes.Contains(hash))
-{
-Log("[IMMUNE MEMORY BLOCK] Known threat created on disk: " + path, "#F87171");
-WriteHistory("IMMUNE_BLOCK", path, "Matched malicious_hashes.txt via Full-System Guard");
-NotifyTray("WatchGuard AV Immune Block", "Blocked known malware: " + Path.GetFileName(path), WinForms.ToolTipIcon.Error);
-KillAndQuarantine(path);
-return;
-}
-}
-if (VerifyCodeSignature(path))
-{
-MarkClean(hash);
-return;
-}
-if (isDownloads)
-{
-Log("[PRIORITY DOWNLOAD] Fast-tracking " + Path.GetFileName(path), "#C084FC");
-EnqueueFile(path, Path.GetFileName(path), "Download", hash, true);
-}
-else
-{
-EnqueueFile(path, Path.GetFileName(path), "System File Event", hash, false);
-}
-});
-}
 public static void StartBrowserCacheWatchers()
 {
 string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -282,14 +350,16 @@ if (dirName.Equals("Cache_Data", StringComparison.OrdinalIgnoreCase) ||
 dirName.Equals("Cache", StringComparison.OrdinalIgnoreCase) ||
 dirName.Equals("cache2", StringComparison.OrdinalIgnoreCase))
 {
-BrowserCacheDirs.Add(dir);
-FileSystemWatcher cw = new FileSystemWatcher(dir);
-cw.IncludeSubdirectories = true;
-cw.NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite;
-cw.Created += (s, e) => OnCacheFileEvent(e.FullPath);
-cw.Changed += (s, e) => OnCacheFileEvent(e.FullPath);
-cw.EnableRaisingEvents = true;
-watchedCount++;
+                    BrowserCacheDirs.Add(dir);
+                    FileSystemWatcher cw = new FileSystemWatcher(dir);
+                    cw.IncludeSubdirectories = true;
+                    cw.NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite;
+                    cw.Created += (s, e) => OnCacheFileEvent(e.FullPath);
+                    cw.Changed += (s, e) => OnCacheFileEvent(e.FullPath);
+                    cw.EnableRaisingEvents = true;
+                    ActiveWatchers.Add(cw);
+                    watchedCount++;
+
 }
 }
 }
@@ -687,6 +757,18 @@ continue;
 if (!File.Exists(item.FilePath) || IsExcluded(item.FilePath)) continue;
 string hash = item.PrecomputedHash ?? ComputeSha256(item.FilePath);
 if (string.IsNullOrEmpty(hash)) continue;
+                    lock (MaliciousHashes)
+                    {
+                        if (MaliciousHashes.Contains(hash))
+                        {
+                            Log("[IMMUNE MEMORY BLOCK] Known malicious hash in queue: " + item.DisplayName, "#F87171");
+                            WriteHistory("IMMUNE_BLOCK", item.FilePath, item.DisplayName + " matched malicious_hashes.txt");
+                            NotifyTray("WatchGuard AV Immune Block", "Quarantined known threat: " + item.DisplayName, WinForms.ToolTipIcon.Error);
+                            KillAndQuarantine(item.FilePath);
+                            continue;
+                        }
+                    }
+
 lock (CleanHashes)
 {
 if (CleanHashes.Contains(hash)) continue;
@@ -1543,6 +1625,8 @@ Log("[Auto-Start Exception] " + ex.Message, "#F87171");
 public static bool IsExcluded(string filePath)
 {
 if (string.IsNullOrEmpty(filePath) || !File.Exists(ExclusionsFile)) return false;
+if (filePath.Equals(Process.GetCurrentProcess().MainModule.FileName, StringComparison.OrdinalIgnoreCase)) return true;
+
 try
 {
 foreach (string line in File.ReadAllLines(ExclusionsFile))
@@ -1636,43 +1720,53 @@ catch { return null; }
 }
 return null;
 }
-private static void LoadHashCache()
-{
-if (File.Exists(CacheFile))
-{
-lock (CleanHashes)
-{
-foreach (string line in File.ReadAllLines(CacheFile))
-{
-string t = line.Trim();
-if (!string.IsNullOrEmpty(t) && !t.StartsWith("#")) CleanHashes.Add(t);
-}
-}
-}
-if (File.Exists(MaliciousCacheFile))
-{
-lock (MaliciousHashes)
-{
-foreach (string line in File.ReadAllLines(MaliciousCacheFile))
-{
-string t = line.Trim();
-if (!string.IsNullOrEmpty(t) && !t.StartsWith("#"))
-{
-MaliciousHashes.Add(t);
-lock (CleanHashes) { CleanHashes.Remove(t); }
-}
-}
-}
-}
-}
+
+        public static void LoadHashCache()
+        {
+            lock (MaliciousHashes)
+            {
+                MaliciousHashes.Clear();
+                if (File.Exists(MaliciousCacheFile))
+                {
+                    foreach (string raw in File.ReadAllLines(MaliciousCacheFile))
+                    {
+                        string h = raw.Trim().ToLowerInvariant();
+                        if (h.Length == 64 && !h.StartsWith("#"))
+                        {
+                            MaliciousHashes.Add(h);
+                        }
+                    }
+                }
+            }
+
+            lock (CleanHashes)
+            {
+                CleanHashes.Clear();
+                if (File.Exists(CacheFile))
+                {
+                    foreach (string raw in File.ReadAllLines(CacheFile))
+                    {
+                        string h = raw.Trim().ToLowerInvariant();
+                        if (h.Length == 64 && !h.StartsWith("#"))
+                        {
+                            lock (MaliciousHashes)
+                            {
+                                if (MaliciousHashes.Contains(h)) continue;
+                            }
+                            CleanHashes.Add(h);
+                        }
+                    }
+                }
+            }
+
+            if (UI != null) UI.UpdateStats();
+        }
+
 
         public static void MarkClean(string hash)
         {
             if (string.IsNullOrEmpty(hash)) return;
-            lock (MaliciousHashes)
-            {
-                if (MaliciousHashes.Contains(hash)) return;
-            }
+           
             lock (CleanHashes)
             {
                 if (CleanHashes.Add(hash))
@@ -1684,8 +1778,9 @@ lock (CleanHashes) { CleanHashes.Remove(t); }
         }
 
         public static void MarkMalicious(string hash)
-        {
-            if (string.IsNullOrEmpty(hash)) return;
+        {               
+
+            
             lock (CleanHashes)
             {
                 if (CleanHashes.Remove(hash))
@@ -1734,6 +1829,11 @@ private ListBox historyList;
 private TextBlock cardTrustedVal, cardImmuneVal, cardCachesVal, cardQuarantineVal;
 private Button btnAutoStart, btnHybrid, btnDownloads, btnCache;
 private Grid viewDashboard, viewQuarantine, viewExceptions, viewHistory;
+
+private Grid viewProcesses;
+private ListBox processList;
+private List<string> processPaths = new List<string>();
+
 private WinForms.NotifyIcon trayIcon;
 private bool isExiting = false;
 public MainWindow()
@@ -1766,6 +1866,22 @@ catch
 SetupTrayIcon(SystemIcons.Shield);
 }
 BuildLayout();
+AllowDrop = true;
+Drop += (s, e) =>
+{
+    if (e.Data.GetDataPresent(DataFormats.FileDrop))
+    {
+        string[] files = (string[])e.Data.GetData(DataFormats.FileDrop);
+        if (files != null)
+        {
+            foreach (string f in files)
+            {
+                if (File.Exists(f)) Task.Run(() => Engine.ManualScanFile(f));
+            }
+        }
+    }
+};
+
 Closing += (s, e) =>
 {
 if (!isExiting)
@@ -1869,40 +1985,56 @@ Engine.Log("[Settings] Hybrid Analysis cloud scoring saved as " + (Engine.UseHyb
 };
 DockPanel.SetDock(btnHybrid, Dock.Bottom);
 sideDock.Children.Add(btnHybrid);
-StackPanel navStack = new StackPanel();
-Button navDash = MakeNavButton("Dashboard & Feed", true);
-Button navQuar = MakeNavButton("Quarantine Vault", false);
-Button navExcl = MakeNavButton("Whitelist Exceptions", false);
-Button navHist = MakeNavButton("Audit History", false);
-Button[] allNavs = new[] { navDash, navQuar, navExcl, navHist };
-navDash.Click += (s, e) => SwitchView(0, allNavs);
-navQuar.Click += (s, e) => SwitchView(1, allNavs);
-navExcl.Click += (s, e) => SwitchView(2, allNavs);
-navHist.Click += (s, e) => SwitchView(3, allNavs);
-navStack.Children.Add(navDash);
-navStack.Children.Add(navQuar);
-navStack.Children.Add(navExcl);
-navStack.Children.Add(navHist);
-sideDock.Children.Add(navStack);
-sidebar.Child = sideDock;
-Grid.SetColumn(sidebar, 0);
-root.Children.Add(sidebar);
-Grid contentHost = new Grid { Margin = new Thickness(24, 20, 24, 20) };
-Grid.SetColumn(contentHost, 1);
-viewDashboard = BuildDashboardView();
-viewQuarantine = BuildQuarantineView();
-viewExceptions = BuildExceptionsView();
-viewHistory = BuildHistoryView();
-viewQuarantine.Visibility = Visibility.Collapsed;
-viewExceptions.Visibility = Visibility.Collapsed;
-viewHistory.Visibility = Visibility.Collapsed;
-contentHost.Children.Add(viewDashboard);
-contentHost.Children.Add(viewQuarantine);
-contentHost.Children.Add(viewExceptions);
-contentHost.Children.Add(viewHistory);
-root.Children.Add(contentHost);
-Content = root;
+            StackPanel navStack = new StackPanel();
+            Button navDash = MakeNavButton("Dashboard & Feed", true);
+            Button navProc = MakeNavButton("Live Processes", false);
+            Button navQuar = MakeNavButton("Quarantine Vault", false);
+            Button navExcl = MakeNavButton("Whitelist Exceptions", false);
+            Button navHist = MakeNavButton("Audit History", false);
+
+            Button[] allNavs = new[] { navDash, navProc, navQuar, navExcl, navHist };
+            navDash.Click += (s, e) => SwitchView(0, allNavs);
+            navProc.Click += (s, e) => SwitchView(1, allNavs);
+            navQuar.Click += (s, e) => SwitchView(2, allNavs);
+            navExcl.Click += (s, e) => SwitchView(3, allNavs);
+            navHist.Click += (s, e) => SwitchView(4, allNavs);
+
+            navStack.Children.Add(navDash);
+            navStack.Children.Add(navProc);
+            navStack.Children.Add(navQuar);
+            navStack.Children.Add(navExcl);
+            navStack.Children.Add(navHist);
+            sideDock.Children.Add(navStack);
+
+            sidebar.Child = sideDock;
+            Grid.SetColumn(sidebar, 0);
+            root.Children.Add(sidebar);
+
+            Grid contentHost = new Grid { Margin = new Thickness(24, 20, 24, 20) };
+            Grid.SetColumn(contentHost, 1);
+
+            viewDashboard = BuildDashboardView();
+            viewProcesses = BuildProcessesView();
+            viewQuarantine = BuildQuarantineView();
+            viewExceptions = BuildExceptionsView();
+            viewHistory = BuildHistoryView();
+
+            viewProcesses.Visibility = Visibility.Collapsed;
+            viewQuarantine.Visibility = Visibility.Collapsed;
+            viewExceptions.Visibility = Visibility.Collapsed;
+            viewHistory.Visibility = Visibility.Collapsed;
+
+            contentHost.Children.Add(viewDashboard);
+            contentHost.Children.Add(viewProcesses);
+            contentHost.Children.Add(viewQuarantine);
+            contentHost.Children.Add(viewExceptions);
+            contentHost.Children.Add(viewHistory);
+
+            root.Children.Add(contentHost);
+            Content = root;
+
 }
+
 private Grid BuildDashboardView()
 {
 Grid g = new Grid();
@@ -2158,35 +2290,131 @@ FontWeight = FontWeights.SemiBold,
 Cursor = System.Windows.Input.Cursors.Hand
 };
 }
-private void SwitchView(int idx, Button[] allNavs)
+
+private Grid BuildProcessesView()
 {
-viewDashboard.Visibility = (idx == 0) ? Visibility.Visible : Visibility.Collapsed;
-viewQuarantine.Visibility = (idx == 1) ? Visibility.Visible : Visibility.Collapsed;
-viewExceptions.Visibility = (idx == 2) ? Visibility.Visible : Visibility.Collapsed;
-viewHistory.Visibility = (idx == 3) ? Visibility.Visible : Visibility.Collapsed;
-for (int i = 0; i < allNavs.Length; i++)
-{
-bool active = (i == idx);
-allNavs[i].Background = active ? BrushFromHex("#1E293B") : System.Windows.Media.Brushes.Transparent;
-allNavs[i].Foreground = active ? System.Windows.Media.Brushes.White : BrushFromHex("#94A3B8");
-allNavs[i].FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
-}
-RefreshLists();
+    Grid g = new Grid();
+    g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+    g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+    g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+    TextBlock hdr = new TextBlock { Text = "Live Process Inspector", FontSize = 18, FontWeight = FontWeights.Bold, Foreground = System.Windows.Media.Brushes.White, Margin = new Thickness(0, 0, 0, 14) };
+    Grid.SetRow(hdr, 0); g.Children.Add(hdr);
+
+    processList = new ListBox
+    {
+        Background = BrushFromHex("#0F172A"),
+        Foreground = System.Windows.Media.Brushes.White,
+        BorderBrush = BrushFromHex("#1E293B"),
+        FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+        FontSize = 12.5,
+        Padding = new Thickness(8)
+    };
+    Grid.SetRow(processList, 1); g.Children.Add(processList);
+
+    StackPanel btns = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 14, 0, 0) };
+    Button bRef = MakePillButton("Refresh Processes", "#2563EB", "#FFFFFF");
+    bRef.Margin = new Thickness(0, 0, 10, 0);
+    bRef.Click += (s, e) => RefreshProcesses();
+
+    Button bScan = MakePillButton("Deep Scan Selected", "#0D9488", "#FFFFFF");
+    bScan.Margin = new Thickness(0, 0, 10, 0);
+    bScan.Click += (s, e) =>
+    {
+        int idx = processList.SelectedIndex;
+        if (idx >= 0 && idx < processPaths.Count)
+        {
+            string target = processPaths[idx];
+            Task.Run(() => Engine.ManualScanFile(target));
+        }
+    };
+
+    Button bKill = MakePillButton("Kill & Quarantine Selected", "#DC2626", "#FFFFFF");
+    bKill.Click += (s, e) =>
+    {
+        int idx = processList.SelectedIndex;
+        if (idx >= 0 && idx < processPaths.Count)
+        {
+            string target = processPaths[idx];
+            Task.Run(() => { Engine.KillAndQuarantine(target); RefreshProcesses(); });
+        }
+    };
+
+    btns.Children.Add(bRef);
+    btns.Children.Add(bScan);
+    btns.Children.Add(bKill);
+    Grid.SetRow(btns, 2); g.Children.Add(btns);
+
+    return g;
 }
 
+public void RefreshProcesses()
+{
+    if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(new Action(RefreshProcesses)); return; }
+    processList.ItemsSource = new[] { "Inspecting running processes & Authenticode signatures..." };
 
-     private void PickFileForManualScan()
-     {
-         var dlg = new Microsoft.Win32.OpenFileDialog
-         {
-             Title = "Select File for Deep VirusTotal & Immune Scan",
-             Filter = "All Files (*.*)|*.*|Executables & Archives (*.exe;*.zip;*.dll;*.bat;*.ps1;*.msi)|*.exe;*.zip;*.dll;*.bat;*.ps1;*.msi"
-         };
-         if (dlg.ShowDialog() == true)
-         {
-             Task.Run(() => Engine.ManualScanFile(dlg.FileName));
-         }
-     }
+    Task.Run(() =>
+    {
+        var rows = new List<string>();
+        var paths = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (Process p in Process.GetProcesses())
+        {
+            try
+            {
+                string path = p.MainModule.FileName;
+                if (string.IsNullOrEmpty(path) || !File.Exists(path) || !seen.Add(path)) continue;
+                bool signed = Engine.VerifyCodeSignature(path);
+                string tag = signed ? "[SIGNED]  " : "[UNSIGNED]";
+                rows.Add(tag + "  PID " + p.Id.ToString().PadRight(6) + "  " + p.ProcessName.PadRight(22) + "  " + path);
+                paths.Add(path);
+            }
+            catch { }
+        }
+
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            processPaths = paths;
+            processList.ItemsSource = rows;
+        }));
+    });
+}
+
+        private void SwitchView(int idx, Button[] allNavs)
+        {
+            viewDashboard.Visibility = (idx == 0) ? Visibility.Visible : Visibility.Collapsed;
+            viewProcesses.Visibility = (idx == 1) ? Visibility.Visible : Visibility.Collapsed;
+            viewQuarantine.Visibility = (idx == 2) ? Visibility.Visible : Visibility.Collapsed;
+            viewExceptions.Visibility = (idx == 3) ? Visibility.Visible : Visibility.Collapsed;
+            viewHistory.Visibility = (idx == 4) ? Visibility.Visible : Visibility.Collapsed;
+
+            for (int i = 0; i < allNavs.Length; i++)
+            {
+                bool active = (i == idx);
+                allNavs[i].Background = active ? BrushFromHex("#1E293B") : System.Windows.Media.Brushes.Transparent;
+                allNavs[i].Foreground = active ? System.Windows.Media.Brushes.White : BrushFromHex("#94A3B8");
+                allNavs[i].FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+            }
+
+            if (idx == 1) RefreshProcesses();
+            else RefreshLists();
+        }
+
+
+        private void PickFileForManualScan()
+        {
+            var dlg = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "Select File for Deep VirusTotal & Immune Scan",
+                Filter = "All Files (*.*)|*.*|Executables & Archives (*.exe;*.zip;*.dll;*.bat;*.ps1;*.msi)|*.exe;*.zip;*.dll;*.bat;*.ps1;*.msi"
+            };
+            if (dlg.ShowDialog() == true)
+            {
+                Task.Run(() => Engine.ManualScanFile(dlg.FileName));
+            }
+        }
+
 
 
 
